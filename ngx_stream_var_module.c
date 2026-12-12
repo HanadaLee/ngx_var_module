@@ -1678,6 +1678,13 @@ ngx_stream_var_compile_args(ngx_conf_t *cf,
         {
             return NGX_ERROR;
         }
+
+        if (rule->func->type == NGX_STREAM_VAR_FUNC_FILE
+            && cv->lengths == NULL
+            && ngx_conf_full_name(cf->cycle, &cv->value, 0) != NGX_OK)
+        {
+            return NGX_ERROR;
+        }
     }
 
 #if (nginx_version >= 1031005)
@@ -3301,24 +3308,29 @@ ngx_stream_var_file_handler(ngx_stream_session_t *s,
 
     args = rule->args->elts;
 
-    if (ngx_stream_complex_value(s, &args[0], &val) != NGX_OK) {
-        return NGX_ERROR;
-    }
+    if (args[0].lengths == NULL) {
+        path = args[0].value;
 
-    path.len = val.len;
-    path.data = ngx_pnalloc(s->connection->pool, path.len + 1);
-    if (path.data == NULL) {
-        return NGX_ERROR;
-    }
+    } else {
+        if (ngx_stream_complex_value(s, &args[0], &val) != NGX_OK) {
+            return NGX_ERROR;
+        }
 
-    ngx_memcpy(path.data, val.data, val.len);
-    path.data[path.len] = '\0';
+        path.len = val.len;
+        path.data = ngx_pnalloc(s->connection->pool, path.len + 1);
+        if (path.data == NULL) {
+            return NGX_ERROR;
+        }
 
-    if (ngx_get_full_name(s->connection->pool,
-                          (ngx_str_t *) &ngx_cycle->prefix, &path)
-        != NGX_OK)
-    {
-        return NGX_ERROR;
+        ngx_memcpy(path.data, val.data, val.len);
+        path.data[path.len] = '\0';
+
+        if (ngx_get_full_name(s->connection->pool,
+                              (ngx_str_t *) &ngx_cycle->prefix, &path)
+            != NGX_OK)
+        {
+            return NGX_ERROR;
+        }
     }
 
     ngx_memzero(&of, sizeof(ngx_open_file_info_t));

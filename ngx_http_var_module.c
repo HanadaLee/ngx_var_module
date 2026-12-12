@@ -1680,6 +1680,13 @@ ngx_http_var_compile_args(ngx_conf_t *cf, ngx_http_var_rule_t *rule,
         {
             return NGX_ERROR;
         }
+
+        if (rule->func->type == NGX_HTTP_VAR_FUNC_FILE
+            && cv->lengths == NULL
+            && ngx_conf_full_name(cf->cycle, &cv->value, 0) != NGX_OK)
+        {
+            return NGX_ERROR;
+        }
     }
 
 #if (nginx_version >= 1031005)
@@ -3315,23 +3322,29 @@ ngx_http_var_file_handler(ngx_http_request_t *r,
 
     args = rule->args->elts;
 
-    if (ngx_http_complex_value(r, &args[0], &val) != NGX_OK) {
-        return NGX_ERROR;
-    }
+    if (args[0].lengths == NULL) {
+        path = args[0].value;
 
-    path.len = val.len;
-    path.data = ngx_pnalloc(r->pool, path.len + 1);
-    if (path.data == NULL) {
-        return NGX_ERROR;
-    }
+    } else {
+        if (ngx_http_complex_value(r, &args[0], &val) != NGX_OK) {
+            return NGX_ERROR;
+        }
 
-    ngx_memcpy(path.data, val.data, val.len);
-    path.data[path.len] = '\0';
+        path.len = val.len;
+        path.data = ngx_pnalloc(r->pool, path.len + 1);
+        if (path.data == NULL) {
+            return NGX_ERROR;
+        }
 
-    if (ngx_get_full_name(r->pool, (ngx_str_t *) &ngx_cycle->prefix, &path)
-        != NGX_OK)
-    {
-        return NGX_ERROR;
+        ngx_memcpy(path.data, val.data, val.len);
+        path.data[path.len] = '\0';
+
+        if (ngx_get_full_name(r->pool, (ngx_str_t *) &ngx_cycle->prefix,
+                              &path)
+            != NGX_OK)
+        {
+            return NGX_ERROR;
+        }
     }
 
     clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
