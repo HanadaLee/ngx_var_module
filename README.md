@@ -298,7 +298,7 @@ var $absent position abc z;  # 0
 
 Repeats the string `count` times. `count` is a nonnegative decimal integer.
 
-**Errors:** An invalid or out-of-range `count` returns empty.
+**Errors:** Returns empty if `count` is invalid or out of range, or if the result would exceed `0x0fffffff` bytes, the maximum variable value length.
 
 ```nginx
 var $repeated repeat ab 3;  # ababab
@@ -553,6 +553,8 @@ var $shift_unsigned urshift 16 2;  # 4
 
 Rounds to `places` fractional digits, padding with zeros when necessary. `places` must be a nonnegative decimal integer. Halfway values are rounded away from zero.
 
+The result is limited to `0x0fffffff` bytes, the maximum variable value length.
+
 **Errors:** Invalid decimal input, including a leading or trailing decimal point, returns empty. An invalid or out-of-range `places` also returns empty.
 
 ```nginx
@@ -695,6 +697,8 @@ var $plus unescape_uri a+b;  # a+b
 | `var $variable base64url_decode value;` | URL-safe Base64 | Binary |
 
 URL-safe Base64 uses `-` and `_` instead of `+` and `/`. Spaces and line breaks before padding are invalid. Decoding stops at the first `=` and ignores the remaining text; for example, `YQ==ignored` decodes to `a`.
+
+Encoding results are limited to `0x0fffffff` bytes. `base64url_encode` applies this limit after removing its optional padding.
 
 **Errors:** Both decoding functions return empty for invalid characters before the first `=`, or a length of `4n + 1` before padding.
 

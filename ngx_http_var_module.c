@@ -31,6 +31,7 @@
 #endif
 
 
+#define NGX_HTTP_VAR_MAX_LEN          0x0fffffff
 #define NGX_HTTP_VAR_FILE_MAX         1024
 #define NGX_HTTP_VAR_NO_ARGS          0
 #define NGX_HTTP_VAR_MAX_ARGS         (ngx_uint_t) -1
@@ -618,6 +619,9 @@ static ngx_int_t ngx_http_var_local_time_handler(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, ngx_http_var_rule_t *rule);
 static ngx_int_t ngx_http_var_unix_time_handler(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, ngx_http_var_rule_t *rule);
+
+static ngx_int_t ngx_http_var_get_time(time_t ts, ngx_uint_t local,
+    struct tm *tm);
 
 static ngx_int_t ngx_http_var_cidr_handler(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, ngx_http_var_rule_t *rule);
@@ -2422,6 +2426,8 @@ ngx_http_var_variable_handler(ngx_http_request_t *r,
     ngx_http_var_rule_t      *rule;
     ngx_http_var_variable_t  *var, **vars;
 
+    ngx_memzero(v, sizeof(ngx_http_variable_value_t));
+
     vcf = ngx_http_get_module_loc_conf(r, ngx_http_var_module);
     index = (ngx_uint_t) data;
 
@@ -2488,14 +2494,16 @@ ngx_http_var_variable_handler(ngx_http_request_t *r,
 
     ctx->evaluating = eval.prev;
 
-    if (rc != NGX_OK) {
+    if (rc != NGX_OK || v->not_found) {
+        v->len = 0;
+        v->data = NULL;
+        v->valid = 0;
         v->not_found = 1;
         return NGX_OK;
     }
 
     v->valid = 1;
     v->no_cacheable = 0;
-    v->not_found = 0;
 
     ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "var: evaluated variable \"%V\", length: %uz",
@@ -2548,18 +2556,15 @@ ngx_http_var_helper_regex_exec(ngx_http_request_t *r, ngx_http_regex_t *re,
     ngx_http_variable_value_t  *vv;
 
 #if (NGX_PCRE2)
-    size_t     *ov;
-    ngx_uint_t  captures;
+    size_t  *ov;
 
     rc = pcre2_match(re->regex, str->data, str->len, start_offset, 0,
                      ctx->match_data, NULL);
 
-    if (rc >= 0) {
-        captures = pcre2_get_ovector_count(ctx->match_data);
-        captures = ngx_min(captures, ctx->captures_size / 3);
+    if (rc > 0) {
         ov = pcre2_get_ovector_pointer(ctx->match_data);
 
-        for (i = 0; i < captures; i++) {
+        for (i = 0; i < (ngx_uint_t) rc; i++) {
             r->captures[i * 2] = ov[i * 2];
             r->captures[i * 2 + 1] = ov[i * 2 + 1];
         }
@@ -2581,10 +2586,18 @@ ngx_http_var_helper_regex_exec(ngx_http_request_t *r, ngx_http_regex_t *re,
         return NGX_ERROR;
     }
 
+    r->ncaptures = rc * 2;
+    r->captures_data = str->data;
+
     for (i = 0; i < re->nvariables; i++) {
         n = re->variables[i].capture;
         index = re->variables[i].index;
         vv = &r->variables[index];
+
+        if (n >= r->ncaptures || r->captures[n] < 0) {
+            *vv = ngx_http_variable_null_value;
+            continue;
+        }
 
         vv->len = r->captures[n + 1] - r->captures[n];
         vv->valid = 1;
@@ -2593,8 +2606,12 @@ ngx_http_var_helper_regex_exec(ngx_http_request_t *r, ngx_http_regex_t *re,
         vv->data = &str->data[r->captures[n]];
     }
 
-    r->ncaptures = rc * 2;
-    r->captures_data = str->data;
+    for (i = 2; i < r->ncaptures; i += 2) {
+        if (r->captures[i] < 0) {
+            r->captures[i] = 0;
+            r->captures[i + 1] = 0;
+        }
+    }
 
     return NGX_OK;
 }
@@ -2621,7 +2638,7 @@ ngx_http_var_helper_add_part(ngx_array_t *parts, u_char *data, size_t len,
         return NGX_OK;
     }
 
-    if (*total > NGX_MAX_SIZE_T_VALUE - len) {
+    if (len > NGX_HTTP_VAR_MAX_LEN - *total) {
         return NGX_ERROR;
     }
 
@@ -3382,6 +3399,7 @@ ngx_http_var_file_handler(ngx_http_request_t *r,
 
     p = ngx_pnalloc(r->pool, size);
     if (p == NULL) {
+        ngx_pool_run_cleanup_file(r->pool, of.fd);
         return NGX_ERROR;
     }
 
@@ -3392,6 +3410,8 @@ ngx_http_var_file_handler(ngx_http_request_t *r,
     file.log = r->connection->log;
 
     n = ngx_read_file(&file, p, size, 0);
+    ngx_pool_run_cleanup_file(r->pool, of.fd);
+
     if (n == NGX_ERROR) {
         return NGX_ERROR;
     }
@@ -3616,10 +3636,10 @@ ngx_http_var_reverse_handler(ngx_http_request_t *r,
     /* Reverse the string */
 
     p = v->data;
-    q = val.data + val.len - 1;
+    q = val.data + val.len;
 
-    while (q >= val.data) {
-        *p++ = *q--;
+    while (q > val.data) {
+        *p++ = *--q;
     }
 
     return NGX_OK;
@@ -3693,6 +3713,7 @@ static ngx_int_t
 ngx_http_var_repeat_handler(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, ngx_http_var_rule_t *rule)
 {
+    size_t                     len;
     u_char                    *p;
     ngx_int_t                  n;
     ngx_str_t                  val, count;
@@ -3721,7 +3742,16 @@ ngx_http_var_repeat_handler(ngx_http_request_t *r,
         return NGX_OK;
     }
 
-    p = ngx_pnalloc(r->pool, val.len * n);
+    if ((size_t) n > NGX_HTTP_VAR_MAX_LEN / val.len) {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "var %V: repeat result too large",
+                      &rule->func->name);
+        return NGX_ERROR;
+    }
+
+    len = val.len * (size_t) n;
+
+    p = ngx_pnalloc(r->pool, len);
     if (p == NULL) {
         return NGX_ERROR;
     }
@@ -3730,7 +3760,7 @@ ngx_http_var_repeat_handler(ngx_http_request_t *r,
         ngx_memcpy(p + i * val.len, val.data, val.len);
     }
 
-    v->len = val.len * (ngx_uint_t) n;
+    v->len = len;
     v->data = p;
 
     return NGX_OK;
@@ -3862,14 +3892,18 @@ ngx_http_var_replace_handler(ngx_http_request_t *r,
 
     /* calculate new length */
 
-    new_len = val.len + count * (replacement.len - search.len);
+    new_len = val.len - count * search.len;
 
-    if (new_len > NGX_MAX_SIZE_T_VALUE) {
+    if (new_len > NGX_HTTP_VAR_MAX_LEN
+        || replacement.len > (NGX_HTTP_VAR_MAX_LEN - new_len) / count)
+    {
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                       "var %V: replacement result too large",
                       &rule->func->name);
         return NGX_ERROR;
     }
+
+    new_len += count * replacement.len;
 
     p = ngx_pnalloc(r->pool, new_len);
     if (p == NULL) {
@@ -5563,13 +5597,15 @@ ngx_http_var_regex_sub_handler(ngx_http_request_t *r,
     start = capture_start;
     end = capture_end;
 
-    if (replacement.len > NGX_MAX_SIZE_T_VALUE - start
-        || val.len - end > NGX_MAX_SIZE_T_VALUE - start - replacement.len)
+    len = val.len - (end - start);
+
+    if (len > NGX_HTTP_VAR_MAX_LEN
+        || replacement.len > NGX_HTTP_VAR_MAX_LEN - len)
     {
         return NGX_ERROR;
     }
 
-    len = start + replacement.len + val.len - end;
+    len += replacement.len;
 
     if (len == 0) {
         v->len = 0;
@@ -6120,7 +6156,7 @@ static ngx_int_t
 ngx_http_var_round_handler(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, ngx_http_var_rule_t *rule)
 {
-    size_t                     number_len, integer_len, fraction_len;
+    size_t                     number_len, integer_len, fraction_len, extra;
     u_char                    *number, *result, *p;
     u_char                    *integer, *fraction;
     ngx_int_t                  precision, i, decimal_point;
@@ -6142,7 +6178,7 @@ ngx_http_var_round_handler(ngx_http_request_t *r,
         }
 
         precision = ngx_atoi(precision_arg.data, precision_arg.len);
-        if (precision == NGX_ERROR || precision < 0) {
+        if (precision < 0) {
             ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                           "var %V: invalid precision",
                           &rule->func->name);
@@ -6157,6 +6193,10 @@ ngx_http_var_round_handler(ngx_http_request_t *r,
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                       "var %V: input is empty",
                       &rule->func->name);
+        return NGX_ERROR;
+    }
+
+    if (val.len > NGX_HTTP_VAR_MAX_LEN) {
         return NGX_ERROR;
     }
 
@@ -6246,10 +6286,25 @@ ngx_http_var_round_handler(ngx_http_request_t *r,
         }
 
         if (fraction_len < (size_t) precision) {
-            i = (decimal_point == -1)
-                ? (1 + precision) : (precision - (ngx_int_t) fraction_len);
+            if (decimal_point == -1) {
+                if (val.len >= NGX_HTTP_VAR_MAX_LEN
+                    || (size_t) precision
+                       > NGX_HTTP_VAR_MAX_LEN - val.len - 1)
+                {
+                    return NGX_ERROR;
+                }
 
-            result = ngx_palloc(r->pool, val.len + i + 1);
+                extra = (size_t) precision + 1;
+
+            } else {
+                extra = (size_t) precision - fraction_len;
+                if (extra > NGX_HTTP_VAR_MAX_LEN - val.len) {
+                    return NGX_ERROR;
+                }
+            }
+
+            i = (ngx_int_t) extra;
+            result = ngx_palloc(r->pool, val.len + i);
             if (result == NULL) {
                 return NGX_ERROR;
             }
@@ -6296,6 +6351,10 @@ ngx_http_var_round_handler(ngx_http_request_t *r,
 
             if (*p < '9') {
                 (*p)++;
+                if ((size_t) (i - 1) > NGX_HTTP_VAR_MAX_LEN) {
+                    return NGX_ERROR;
+                }
+
                 v->data = result + 1;
                 v->len = i - 1;
                 return NGX_OK;
@@ -6308,11 +6367,19 @@ ngx_http_var_round_handler(ngx_http_request_t *r,
         if (is_negative) {
             result[0] = result[1];
             result[1] = '1';
+            if ((size_t) i > NGX_HTTP_VAR_MAX_LEN) {
+                return NGX_ERROR;
+            }
+
             v->data = result;
             v->len = i;
 
         } else {
             result[0] = '1';
+            if ((size_t) i > NGX_HTTP_VAR_MAX_LEN) {
+                return NGX_ERROR;
+            }
+
             v->data = result;
             v->len = i;
         }
@@ -6368,6 +6435,10 @@ ngx_http_var_round_handler(ngx_http_request_t *r,
     while (p > result + (is_negative ? 1 : 0)) {
         if (*p < '9') {
             (*p)++;
+            if ((size_t) (i - 1) > NGX_HTTP_VAR_MAX_LEN) {
+                return NGX_ERROR;
+            }
+
             v->data = result + 1;
             v->len = i - 1;
             return NGX_OK;
@@ -6380,11 +6451,19 @@ ngx_http_var_round_handler(ngx_http_request_t *r,
     if (is_negative) {
         result[0] = result[1];
         result[1] = '1';
+        if ((size_t) i > NGX_HTTP_VAR_MAX_LEN) {
+            return NGX_ERROR;
+        }
+
         v->data = result;
         v->len = i;
 
     } else {
         result[0] = '1';
+        if ((size_t) i > NGX_HTTP_VAR_MAX_LEN) {
+            return NGX_ERROR;
+        }
+
         v->data = result;
         v->len = i;
     }
@@ -6617,7 +6696,11 @@ ngx_http_var_hex_encode_handler(ngx_http_request_t *r,
         return NGX_OK;
     }
 
-    v->len = val.len << 1;
+    if (val.len > NGX_HTTP_VAR_MAX_LEN / 2) {
+        return NGX_ERROR;
+    }
+
+    v->len = val.len * 2;
     v->data = ngx_pnalloc(r->pool, v->len);
     if (v->data == NULL) {
         return NGX_ERROR;
@@ -6836,8 +6919,14 @@ ngx_http_var_escape_handler(ngx_http_request_t *r,
 
     src = val.data;
 
-    escape = 2 * ngx_escape_uri(NULL, src, val.len, type);
-    len = val.len + escape;
+    escape = ngx_escape_uri(NULL, src, val.len, type);
+    if (val.len > NGX_HTTP_VAR_MAX_LEN
+        || escape > (NGX_HTTP_VAR_MAX_LEN - val.len) / 2)
+    {
+        return NGX_ERROR;
+    }
+
+    len = val.len + 2 * escape;
 
     dst = ngx_pnalloc(r->pool, len);
     if (dst == NULL) {
@@ -6915,6 +7004,17 @@ ngx_http_var_base64_encode_handler(ngx_http_request_t *r,
     }
 
     dst.len = ngx_base64_encoded_length(val.len);
+
+    if (rule->func->type != NGX_HTTP_VAR_FUNC_BASE64_ENCODE
+        && val.len % 3 != 0)
+    {
+        dst.len -= 3 - val.len % 3;
+    }
+
+    if (dst.len > NGX_HTTP_VAR_MAX_LEN) {
+        return NGX_ERROR;
+    }
+
     dst.data = ngx_pnalloc(r->pool, dst.len);
     if (dst.data == NULL) {
         return NGX_ERROR;
@@ -7713,6 +7813,29 @@ done:
 
 
 static ngx_int_t
+ngx_http_var_get_time(time_t ts, ngx_uint_t local, struct tm *tm)
+{
+    struct tm  *tp;
+
+#if (NGX_HAVE_LOCALTIME_R)
+    tp = local ? localtime_r(&ts, tm) : gmtime_r(&ts, tm);
+#else
+    tp = local ? localtime(&ts) : gmtime(&ts);
+#endif
+
+    if (tp == NULL || tp->tm_year > (int) NGX_MAX_INT32_VALUE - 1900) {
+        return NGX_ERROR;
+    }
+
+#if !(NGX_HAVE_LOCALTIME_R)
+    *tm = *tp;
+#endif
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
 ngx_http_var_gmt_time_handler(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, ngx_http_var_rule_t *rule)
 {
@@ -7738,7 +7861,7 @@ ngx_http_var_gmt_time_handler(ngx_http_request_t *r,
             return NGX_ERROR;
         }
 
-        ts = ngx_atoi(val.data, val.len);
+        ts = ngx_atotm(val.data, val.len);
         if (ts == NGX_ERROR) {
             ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                           "var %V: invalid Unix timestamp",
@@ -7768,7 +7891,7 @@ ngx_http_var_gmt_time_handler(ngx_http_request_t *r,
     if (format.len == 11
         && ngx_strncmp(format.data, "cookie_time", 11) == 0)
     {
-        p = ngx_pnalloc(r->pool, sizeof("Thu, 18-Nov-10 11:27:35 GMT") - 1);
+        p = ngx_pnalloc(r->pool, sizeof("Thu, 18-Nov-2010 11:27:35 GMT") - 1);
         if (p == NULL) {
             return NGX_ERROR;
         }
@@ -7801,7 +7924,9 @@ ngx_http_var_gmt_time_handler(ngx_http_request_t *r,
     ngx_memcpy(fmt, format.data, format.len);
     fmt[format.len] = '\0';
 
-    ngx_libc_gmtime(ts, &tm);
+    if (ngx_http_var_get_time(ts, 0, &tm) != NGX_OK) {
+        return NGX_ERROR;
+    }
 
     v->len = strftime(buf, sizeof(buf), fmt, &tm);
     if (v->len == 0) {
@@ -7847,7 +7972,7 @@ ngx_http_var_local_time_handler(ngx_http_request_t *r,
             return NGX_ERROR;
         }
 
-        ts = ngx_atoi(val.data, val.len);
+        ts = ngx_atotm(val.data, val.len);
         if (ts == NGX_ERROR) {
             ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                           "var %V: invalid Unix timestamp",
@@ -7883,7 +8008,9 @@ ngx_http_var_local_time_handler(ngx_http_request_t *r,
     ngx_memcpy(fmt, format.data, format.len);
     fmt[format.len] = '\0';
 
-    ngx_libc_localtime(ts, &tm);
+    if (ngx_http_var_get_time(ts, 1, &tm) != NGX_OK) {
+        return NGX_ERROR;
+    }
 
     v->len = strftime(buf, sizeof(buf), fmt, &tm);
     if (v->len == 0) {
@@ -7910,7 +8037,7 @@ ngx_http_var_unix_time_handler(ngx_http_request_t *r,
 {
     time_t                     ts;
     u_char                    *p;
-    ngx_tm_t                   tm;
+    struct tm                  tm;
     ngx_int_t                  timezone_offset;
     ngx_str_t                  val, format, timezone;
     ngx_uint_t                 i;
@@ -7960,7 +8087,9 @@ ngx_http_var_unix_time_handler(ngx_http_request_t *r,
             return NGX_ERROR;
         }
 
-        if (ngx_strncasecmp(timezone.data, (u_char *) "gmt", 3) != 0) {
+        if (timezone.len < 3
+            || ngx_strncasecmp(timezone.data, (u_char *) "gmt", 3) != 0)
+        {
             ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                           "var %V: invalid timezone format",
                           &rule->func->name);
@@ -8010,16 +8139,38 @@ ngx_http_var_unix_time_handler(ngx_http_request_t *r,
     ngx_memcpy(buf, format.data, format.len);
     buf[format.len] = '\0';
 
-    ngx_memzero(&tm, sizeof(ngx_tm_t));
+    if (val.len == 0) {
+        return NGX_ERROR;
+    }
 
-    if (strptime((char *) val.data, buf, &tm) == NULL) {
+    p = ngx_pnalloc(r->pool, val.len + 1);
+    if (p == NULL) {
+        return NGX_ERROR;
+    }
+
+    ngx_memcpy(p, val.data, val.len);
+    p[val.len] = '\0';
+
+    ngx_memzero(&tm, sizeof(struct tm));
+
+    if (strptime((char *) p, buf, &tm) == NULL) {
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
                       "var %V: failed to parse date string",
                       &rule->func->name);
         return NGX_ERROR;
     }
 
-    ts = timegm(&tm) - timezone_offset;
+    ts = timegm(&tm);
+
+    if ((timezone_offset > 0
+         && ts < -NGX_MAX_TIME_T_VALUE - 1 + timezone_offset)
+        || (timezone_offset < 0
+            && ts > NGX_MAX_TIME_T_VALUE + timezone_offset))
+    {
+        return NGX_ERROR;
+    }
+
+    ts -= timezone_offset;
 
 set_unix_time:
 
